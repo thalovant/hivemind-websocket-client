@@ -110,3 +110,6 @@ For `BUS` messages, `emit()` (`client.py`) auto-injects `source`, `platform`, `d
 
 ### What CLI commands are available?
 `set-identity`, `terminal`, `send-mycroft`, `escalate`, `propagate`, `test-identity`, `forget-server`, `reset-pgp`, `ping`. Run `hivemind-client --help` for the full list. Source: `hmclient_cmds` in `scripts.py`
+
+### Why does a large binary message start with an 8 KB Noise chunk?
+A satellite can play TTS audio from the first chunk. 8192 bytes fit in a fresh TCP connection's first window, and the chunks then double to 65000 (`NoiseTransport.send_message`, `FIRST_CHUNK_SIZE`), so the next one arrives before the audio runs out. JSON messages keep 65000-byte chunks. Pass `first_chunk_size=CHUNK_SIZE` for full chunks.
