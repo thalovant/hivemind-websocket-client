@@ -76,6 +76,16 @@ _FRAME_LAST = b"\x05"  # the final chunk of a multi-frame message
 # implementation overhead.
 CHUNK_SIZE = 65000
 
+# The chunks of a multi-frame BINARY message start small and double up to
+# CHUNK_SIZE, so a receiver that uses a binary frame as it arrives (a
+# satellite playing TTS audio) gets its first bytes after one small Noise
+# message instead of a whole 65000-byte one, and the next before those run
+# out. 8192 bytes fit in a fresh TCP connection's first window (about 14 KB)
+# and hold 0.18 s of 22.05 kHz 16-bit audio. Receivers reassemble chunks of
+# any size, so this is not a wire change. A JSON message is only usable whole,
+# so its chunks all stay CHUNK_SIZE.
+FIRST_CHUNK_SIZE = 8192
+
 # Bounded reassembly budget: a multi-frame message may not accumulate more
 # than this many bytes before the whole buffer is dropped. This caps the
 # memory a peer can force us to allocate from a single message (DoS/OOM
@@ -197,14 +207,17 @@ class NoiseTransport:
             return self._hs.encrypt(plaintext)
 
     def send_message(self, payload: Union[str, bytes],
-                     raw_send: Callable[[bytes], None]) -> None:
+                     raw_send: Callable[[bytes], None],
+                     first_chunk_size: Optional[int] = None) -> None:
         """Encrypt and send one message, chunking it if it is oversize.
 
         A message whose marked plaintext fits in one Noise transport message
         is sent as a SINGLE frame, byte identical to :meth:`encrypt_frame`.
         A larger message is split into FIRST / MORE* / LAST chunks, each its
         own Noise transport message. ``raw_send`` puts one binary websocket
-        message on the wire.
+        message on the wire. The FIRST chunk of a BINARY message holds
+        :data:`FIRST_CHUNK_SIZE` bytes, and each next chunk twice the one
+        before, up to :data:`CHUNK_SIZE`.
 
         The whole send holds ``_send_lock`` so every chunk of one message is
         encrypted and placed on the wire contiguously and in order: the Noise
@@ -215,30 +228,44 @@ class NoiseTransport:
             payload: a serialized JSON HiveMessage (str) or a WIRE-1 binary
                 frame (bytes).
             raw_send: callback that transmits one binary websocket message.
+            first_chunk_size: bytes in the FIRST chunk of a multi-frame
+                message, 1 to :data:`CHUNK_SIZE`; the chunks after it double
+                up to :data:`CHUNK_SIZE`. ``None`` means
+                :data:`FIRST_CHUNK_SIZE` for a binary payload and
+                :data:`CHUNK_SIZE` for a JSON one. :data:`CHUNK_SIZE` sends
+                every chunk full size, for a transport that pays a round trip
+                per frame (HTTP).
+
+        Raises:
+            ValueError: ``first_chunk_size`` is not between 1 and
+                :data:`CHUNK_SIZE`.
         """
         if isinstance(payload, str):
             body = payload.encode("utf-8")
             single, first = _FRAME_JSON, _FRAME_FIRST_JSON
+            default_first = CHUNK_SIZE
         else:
             body = bytes(payload)
             single, first = _FRAME_BINARY, _FRAME_FIRST_BINARY
+            default_first = FIRST_CHUNK_SIZE
+        if first_chunk_size is None:
+            first_chunk_size = default_first
+        if not 1 <= first_chunk_size <= CHUNK_SIZE:
+            raise ValueError(f"first_chunk_size must be 1 to {CHUNK_SIZE}, "
+                             f"not {first_chunk_size}")
 
         with self._send_lock:
             if len(body) <= CHUNK_SIZE:
                 raw_send(self._hs.encrypt(single + body))
                 return
-            last = len(body) - CHUNK_SIZE  # start offset of the final chunk
-            offset = 0
+            raw_send(self._hs.encrypt(first + body[:first_chunk_size]))
+            offset, size = first_chunk_size, first_chunk_size
             while offset < len(body):
-                chunk = body[offset:offset + CHUNK_SIZE]
-                if offset == 0:
-                    marker = first
-                elif offset >= last:
-                    marker = _FRAME_LAST
-                else:
-                    marker = _FRAME_MORE
-                raw_send(self._hs.encrypt(marker + chunk))
-                offset += CHUNK_SIZE
+                size = min(size * 2, CHUNK_SIZE)
+                end = offset + size
+                marker = _FRAME_LAST if end >= len(body) else _FRAME_MORE
+                raw_send(self._hs.encrypt(marker + body[offset:end]))
+                offset = end
 
     def _reset_reassembly(self) -> None:
         self._reasm = None

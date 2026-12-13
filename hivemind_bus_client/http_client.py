@@ -16,7 +16,7 @@ from hivemind_bus_client.client import BinaryDataCallbacks
 from hivemind_bus_client.encryption import (encrypt_as_json, decrypt_from_json, encrypt_bin, decrypt_bin,
                                             SupportedEncodings, SupportedCiphers, hybrid_encrypt)
 from hivemind_bus_client.exceptions import MetadataTooLarge
-from hivemind_bus_client.noise import NoiseTransportFailed
+from hivemind_bus_client.noise import CHUNK_SIZE, NoiseTransportFailed
 from hivemind_bus_client.identity import NodeIdentity, shared_identity_for
 from hivemind_bus_client.message import HiveMessage, HiveMessageType, HiveMindBinaryPayloadType
 from hivemind_bus_client.protocol import HiveMindSlaveProtocol
@@ -460,16 +460,19 @@ class HiveMindHTTPClient(threading.Thread):
         if noise_transport is not None:
             # protocol v3: the Noise transport CipherState replaces the v2
             # AEAD, HELLO included; send_message chunks an oversize payload
-            # transparently, one POST per frame. There is no response to
-            # return: each frame's POST is checked as it goes. The transport
-            # is captured under the session lock so a concurrent
+            # transparently, one POST per frame, so every chunk is full size
+            # (first_chunk_size): smaller first ones would cost more POSTs
+            # and the hub uses no frame before the last. There is no
+            # response to return: each frame's POST is checked as it goes.
+            # The transport is captured under the session lock so a concurrent
             # disconnect()+connect() cannot swap it out from under this send;
             # _send_noise_frame is bound to this transport so a stale send
             # that outlives it never invalidates the session connect() has
             # since installed.
             noise_transport.send_message(
                 bitstr.bytes if bitstr is not None else serialize_message(message),
-                lambda frame: self._send_noise_frame(frame, noise_transport))
+                lambda frame: self._send_noise_frame(frame, noise_transport),
+                first_chunk_size=CHUNK_SIZE)
             return
 
         if bitstr is not None:
