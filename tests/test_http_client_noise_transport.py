@@ -17,6 +17,7 @@ from ovos_bus_client import Message as MycroftMessage
 from hivemind_bus_client.http_client import HiveMindHTTPClient
 from hivemind_bus_client.message import HiveMessage, HiveMessageType
 from hivemind_bus_client.noise import (
+    CHUNK_SIZE,
     NOISE_PATTERN_XX,
     NOISE_SUITE_CHACHA,
     NoiseTransport,
@@ -461,3 +462,25 @@ def test_a_message_survives_the_round_trip_through_real_noise_transports(size):
     received = receiver._handle_hive_protocol.call_args[0][0]
     assert received.msg_type == HiveMessageType.HELLO
     assert received.payload == payload
+
+
+def test_a_large_binary_message_is_posted_in_full_chunks():
+    """Each frame costs the HTTP client one POST and the hub uses no frame
+    before the last, so it keeps every chunk full size (no small first one)."""
+    sender_transport, receiver_transport = _transport_pair()
+    sender = _client(sender_transport)
+    posted = []
+
+    def capture(url, data, params, timeout):
+        posted.append(pybase64.b64decode(data["message"]))
+        return _ok_response({"status": "ok"})
+
+    payload = b"\x07" * (CHUNK_SIZE * 2)
+    bitstr = MagicMock(bytes=payload)
+    message = HiveMessage(HiveMessageType.BINARY, b"")
+    with patch("hivemind_bus_client.http_client.get_bitstring", return_value=bitstr), \
+            patch("hivemind_bus_client.http_client.requests.post", side_effect=capture):
+        sender.emit(message)
+
+    plain = [receiver_transport._hs.decrypt(frame) for frame in posted]
+    assert [len(p) - 1 for p in plain] == [CHUNK_SIZE, CHUNK_SIZE]

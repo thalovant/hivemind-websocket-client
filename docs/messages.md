@@ -111,7 +111,7 @@ The client picks the form of each frame in `emit()`:
 - `compress=True` compresses the binary frame. [Wire format](wire-format.md) gives the bit layout. `get_bitstring(compressed=None)` picks the smaller of the two forms.
 - A frame whose metadata does not fit in 255 bytes goes as JSON text, except `BINARY`, which raises `MetadataTooLarge`.
 
-In a protocol-v3 session, the Noise transport encrypts each frame, text or binary, and sends it as a WebSocket binary message. A frame of more than 65000 bytes goes in chunks. The legacy handshake (protocol 2 and lower) encrypts a binary frame with `encrypt_bin`, and a text frame with `encrypt_as_json`. `encrypt_as_json` writes the ciphertext, the tag and the nonce as text in one of the encodings of `SupportedEncodings`. The hub selects the encoding during the handshake.
+In a protocol-v3 session, the Noise transport encrypts each frame, text or binary, and sends it as a WebSocket binary message. A frame of more than 65000 bytes goes in chunks of up to 65000 bytes (`CHUNK_SIZE`). The chunks of a binary frame start at 8192 bytes (`FIRST_CHUNK_SIZE`) and double, so a receiver that plays audio as it arrives can start after the first small chunk. A receiver must accept chunks of any size. The legacy handshake (protocol 2 and lower) encrypts a binary frame with `encrypt_bin`, and a text frame with `encrypt_as_json`. `encrypt_as_json` writes the ciphertext, the tag and the nonce as text in one of the encodings of `SupportedEncodings`. The hub selects the encoding during the handshake.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="img/encoding-sizes-dark.svg">

@@ -15,12 +15,17 @@ from poorman_handshake.noise import derive_psk
 
 from hivemind_bus_client.noise import (
     CHUNK_SIZE,
+    FIRST_CHUNK_SIZE,
     NOISE_PATTERN_XX,
     NOISE_SUITE_CHACHA,
     NoiseTransport,
     NoiseTransportFailed,
     _FRAME_BINARY,
+    _FRAME_FIRST_BINARY,
+    _FRAME_FIRST_JSON,
     _FRAME_JSON,
+    _FRAME_LAST,
+    _FRAME_MORE,
     build_prologue,
     noise_protocol_name,
     start_noise_handshake,
@@ -108,17 +113,110 @@ class TestSizeBoundaries(unittest.TestCase):
     def test_payload_exact_multiple_of_chunk_size(self):
         ta, tb = _pair()
         for n in (2, 3):
-            payload = b"b" * (CHUNK_SIZE * n)
+            payload = "b" * (CHUNK_SIZE * n)
             wire, msg = _send_recv(ta, tb, payload)
             self.assertEqual(len(wire), n)
             self.assertEqual(msg, payload)
 
+    def test_binary_exact_multiple_of_chunk_size(self):
+        # a binary payload's chunks ramp up (8192, 16384, 32768, then 65000),
+        # so it needs more frames than full chunks would
+        ta, tb = _pair()
+        for n, frames in ((2, 5), (3, 6)):
+            payload = b"b" * (CHUNK_SIZE * n)
+            wire, msg = _send_recv(ta, tb, payload)
+            self.assertEqual(len(wire), frames)
+            self.assertEqual(msg, payload)
+
     def test_payload_multiple_plus_one(self):
         ta, tb = _pair()
-        payload = b"c" * (CHUNK_SIZE * 3 + 1)
+        payload = "c" * (CHUNK_SIZE * 3 + 1)
         wire, msg = _send_recv(ta, tb, payload)
         self.assertEqual(len(wire), 4)
+        payload = b"c" * (CHUNK_SIZE * 3 + 1)
+        wire, msg = _send_recv(ta, tb, payload)
+        self.assertEqual(len(wire), 6)  # 8192 + 16384 + 32768 + 3 more
         self.assertEqual(msg, payload)
+
+
+def _chunks(payload, **kwargs):
+    """Send payload and return each wire frame's (marker, body length)."""
+    ta, tb = _pair()
+    wire = []
+    ta.send_message(payload, wire.append, **kwargs)
+    plain = [tb._hs.decrypt(frame) for frame in wire]
+    return [(p[:1], len(p) - 1) for p in plain]
+
+
+class TestSmallFirstChunk(unittest.TestCase):
+    """The chunks of a large binary message start small and double, so a
+    receiver that plays a binary frame as it arrives (TTS audio) starts
+    sooner and does not run dry before the next chunk."""
+
+    def test_a_tts_sized_binary_message_starts_small_and_doubles(self):
+        size = 345 * 1024  # a 4 s sentence of 22.05 kHz 16-bit WAV
+        chunks = _chunks(b"\x01" * size)
+        self.assertEqual(FIRST_CHUNK_SIZE, 8192)
+        self.assertEqual(chunks[:4], [(_FRAME_FIRST_BINARY, 8192),
+                                      (_FRAME_MORE, 16384),
+                                      (_FRAME_MORE, 32768),
+                                      (_FRAME_MORE, CHUNK_SIZE)])
+        for marker, n in chunks[4:-1]:
+            self.assertEqual((marker, n), (_FRAME_MORE, CHUNK_SIZE))
+        self.assertEqual(chunks[-1][0], _FRAME_LAST)
+        self.assertLessEqual(chunks[-1][1], CHUNK_SIZE)
+        self.assertEqual(sum(n for _, n in chunks), size)
+
+    def test_the_smallest_multi_frame_binary_message(self):
+        chunks = _chunks(b"z" * (CHUNK_SIZE + 1))
+        self.assertEqual(chunks, [(_FRAME_FIRST_BINARY, 8192),
+                                  (_FRAME_MORE, 16384),
+                                  (_FRAME_MORE, 32768),
+                                  (_FRAME_LAST, CHUNK_SIZE + 1 - 57344)])
+
+    def test_a_large_json_message_keeps_full_chunks(self):
+        # a JSON message is only usable whole: a small first chunk would only
+        # add a frame
+        chunks = _chunks("j" * (CHUNK_SIZE * 2 + 3))
+        self.assertEqual(chunks, [(_FRAME_FIRST_JSON, CHUNK_SIZE),
+                                  (_FRAME_MORE, CHUNK_SIZE),
+                                  (_FRAME_LAST, 3)])
+
+    def test_a_caller_can_ask_for_full_chunks(self):
+        chunks = _chunks(b"f" * (CHUNK_SIZE * 2), first_chunk_size=CHUNK_SIZE)
+        self.assertEqual(chunks, [(_FRAME_FIRST_BINARY, CHUNK_SIZE),
+                                  (_FRAME_LAST, CHUNK_SIZE)])
+
+    def test_a_caller_can_ask_for_a_small_json_first_chunk(self):
+        chunks = _chunks("s" * (CHUNK_SIZE + 10), first_chunk_size=20000)
+        self.assertEqual(chunks, [(_FRAME_FIRST_JSON, 20000),
+                                  (_FRAME_MORE, 40000),
+                                  (_FRAME_LAST, CHUNK_SIZE + 10 - 60000)])
+
+    def test_a_message_that_fits_one_frame_is_unchanged(self):
+        # byte identical to the pre-chunking wire, whatever first_chunk_size
+        for size in (FIRST_CHUNK_SIZE + 1, CHUNK_SIZE):
+            self.assertEqual(_chunks(b"u" * size), [(_FRAME_BINARY, size)])
+            self.assertEqual(_chunks(b"u" * size, first_chunk_size=1),
+                             [(_FRAME_BINARY, size)])
+
+    def test_a_first_chunk_size_out_of_range_is_refused(self):
+        ta, _ = _pair()
+        wire = []
+        for bad in (0, -1, CHUNK_SIZE + 1):
+            with self.assertRaises(ValueError):
+                ta.send_message(b"x" * (CHUNK_SIZE + 1), wire.append,
+                                first_chunk_size=bad)
+        self.assertEqual(wire, [])
+
+    def test_the_receiver_reassembles_any_first_chunk_size(self):
+        payload = bytes(range(256)) * 1200  # 307200 bytes, not uniform
+        for first in (1, 4096, FIRST_CHUNK_SIZE, CHUNK_SIZE - 1, CHUNK_SIZE):
+            ta, tb = _pair()
+            wire = []
+            ta.send_message(payload, wire.append, first_chunk_size=first)
+            out = [tb.decrypt_frame(f) for f in wire]
+            self.assertEqual([m for m in out if m is not None], [payload])
 
 
 class TestLargeRoundTrip(unittest.TestCase):
